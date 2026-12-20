@@ -5,6 +5,10 @@ governance feed (SailPoint-style CSV), with every step audited. It also gives AI
 such as an MCP server's database tools, their own identity: no password, a named owner,
 read-only access and a hard expiry.
 
+**PostgreSQL version:** [`postgres/`](postgres/) applies the same lifecycle and feed format to
+PostgreSQL 16 or later. Its README explains where the two designs differ and why (transactional
+DDL, no autonomous transactions, no proxy login).
+
 > **About this repository.** This is a public re-creation of a pattern I built at
 > DentaQuest, written from scratch with made-up roles, job codes and people. It contains
 > no DentaQuest code or data. The AI agent identity part is a lab I designed for this
@@ -102,7 +106,7 @@ proxy session as each agent:
 ```python
 from agent_identity.session import open_agent_session, whoami
 
-conn = open_agent_session("db-host:1521/FREEPDB1", gateway_password, "AGT_REPORTER",
+conn = open_agent_session("db-host:1521/ORCLPDB1", gateway_password, "AGT_REPORTER",
                           end_user="jsmith@example.org")
 whoami(conn)
 # {'session_user': 'AGT_REPORTER', 'proxy_user': 'MCP_GATEWAY',
@@ -120,10 +124,10 @@ Two things to know:
 
 ## Running it
 
-Written for Oracle 19c and works on 18c or later (agent accounts use `NO AUTHENTICATION`,
-added in 18c). Oracle publishes no free 19c container image, so CI runs the full test suite on
-18c XE, 21c XE and 23ai Free, the versions on either side of 19c. The scripts assume a `USERS`
-tablespace and work in a PDB or a 19c non-CDB.
+Written for Oracle 19c (it needs 18c or later, because agent accounts use `NO AUTHENTICATION`).
+Oracle publishes no free 19c container image, so CI runs the full test suite on 18c XE, the
+nearest free release: 19c is the long-term release of the same 12.2 code line. The scripts
+assume a `USERS` tablespace and work in a PDB or a 19c non-CDB.
 
 Install:
 
@@ -138,7 +142,7 @@ Install:
 Apply a feed:
 
 ```
-export ORA_CONNECT=//db-host:1521/FREEPDB1 ORA_PASSWORD=...   # sailpoint_svc
+export ORA_CONNECT=//db-host:1521/ORCLPDB1 ORA_PASSWORD=...   # sailpoint_svc
 bin/run_feed.sh --check samples/feed.csv    # validate only, nothing runs
 bin/run_feed.sh samples/feed.csv
 ```
@@ -154,8 +158,9 @@ for labs and CI.
   movers, leavers, open sessions, the append-only audit table, service account limits, and
   every agent identity rule (proxy-only access, owner checks, the 90-day cap, owner
   termination, the expiry sweep and renewal).
-- CI runs the database suite on Oracle 18c, 21c and 23ai in parallel containers (install, test,
-  uninstall), plus the feed runner tests and a gitleaks secret scan.
+- CI runs the Oracle suite on 18c XE (the free stand-in for 19c) and the PostgreSQL suite on 16,
+  17 and 18, each in its own container (install, test, uninstall), plus both feed runner suites
+  and a gitleaks secret scan.
 
 ## Limitations
 
