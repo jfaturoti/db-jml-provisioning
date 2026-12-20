@@ -21,26 +21,14 @@ jobs:
         run: bash tests/test_run_feed.sh
 
   oracle:
-    # Written for 19c. Oracle publishes no free 19c container image, so this tests the
-    # versions on both sides of it: 18c (the oldest with NO AUTHENTICATION), 21c and 23ai.
-    name: Package tests on Oracle ${{ matrix.version }}
+    # Targets Oracle 19c. Oracle publishes no free 19c container image, so this runs on
+    # 18c XE, the nearest free release: 19c is the long-term release of the same 12.2
+    # code line (18c is 12.2.0.2, 19c is 12.2.0.3).
+    name: Package tests on Oracle 18c XE (stand-in for 19c)
     runs-on: ubuntu-latest
-    timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - version: "18c XE"
-            image: gvenzl/oracle-xe:18-slim
-            pdb: XEPDB1
-          - version: "21c XE"
-            image: gvenzl/oracle-xe:21-slim
-            pdb: XEPDB1
-          - version: "23ai Free"
-            image: gvenzl/oracle-free:23-slim
-            pdb: FREEPDB1
+    timeout-minutes: 30
     env:
-      PDB: ${{ matrix.pdb }}
+      PDB: XEPDB1
     steps:
       - uses: actions/checkout@v4
 
@@ -55,17 +43,23 @@ jobs:
             echo "$v=$pw" >> "$GITHUB_ENV"
           done
 
-      - name: Start Oracle ${{ matrix.version }}
+      - name: Start Oracle 18c XE
         run: |
           docker run -d --name oracle -p 1521:1521 \
             -e ORACLE_PASSWORD="$ORACLE_SYSTEM_PASSWORD" \
             -v "$PWD/sql:/sql:ro" \
-            "${{ matrix.image }}"
+            gvenzl/oracle-xe:18-slim
           for _ in $(seq 1 180); do
-            if docker logs oracle 2>&1 | grep -q "DATABASE IS READY TO USE"; then exit 0; fi
+            # Read the log into a variable first: piping straight into grep -q can report a
+            # false "not ready" under pipefail.
+            log=$(docker logs oracle 2>&1 || true)
+            if grep -q "DATABASE IS READY TO USE" <<< "$log"; then exit 0; fi
+            if [ "$(docker inspect -f '{{.State.Running}}' oracle)" != "true" ]; then
+              echo "container stopped"; echo "$log" | tail -50; exit 1
+            fi
             sleep 5
           done
-          docker logs oracle
+          docker logs oracle 2>&1 | tail -50
           exit 1
 
       - name: Install (setup as SYS, objects and package as IAM_ADMIN)
@@ -91,9 +85,9 @@ jobs:
 
       - name: Integration tests
         env:
-          ORACLE_DSN: localhost:1521/${{ matrix.pdb }}
+          ORACLE_DSN: localhost:1521/XEPDB1
           SQLPLUS: docker exec -i oracle sqlplus
-          ORA_CONNECT: //localhost:1521/${{ matrix.pdb }}
+          ORA_CONNECT: //localhost:1521/XEPDB1
         run: python -m unittest -v tests.test_session_unit tests.test_oracle
 
       - name: Uninstall cleanly
@@ -103,6 +97,86 @@ jobs:
             echo "@/sql/99_uninstall.sql"
             echo "exit"
           } | docker exec -i oracle sqlplus -s -L /nolog
+
+      - name: Show the database log if anything failed
+        if: failure()
+        run: docker logs oracle 2>&1 | tail -80 || true
+
+  postgres-shell:
+    name: PostgreSQL feed runner (no database)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lint shell scripts
+        run: shellcheck postgres/bin/run_feed.sh postgres/tests/test_run_feed.sh
+      - name: Feed runner tests
+        run: bash postgres/tests/test_run_feed.sh
+
+  postgres:
+    name: PostgreSQL ${{ matrix.version }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ["16", "17", "18"]
+    env:
+      PGHOST: localhost
+      PGPORT: "5432"
+      PGDATABASE: jmltest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Make throwaway passwords for this run
+        run: |
+          for v in PG_SUPER_PASSWORD SVC_PASSWORD GATEWAY_PASSWORD; do
+            pw="P$(openssl rand -hex 8)q"
+            echo "::add-mask::$pw"
+            echo "$v=$pw" >> "$GITHUB_ENV"
+          done
+
+      - name: Start PostgreSQL ${{ matrix.version }}
+        run: |
+          docker run -d --name pg -p 5432:5432 \
+            -e POSTGRES_PASSWORD="$PG_SUPER_PASSWORD" -e POSTGRES_DB=jmltest \
+            "postgres:${{ matrix.version }}"
+          for _ in $(seq 1 60); do
+            if PGPASSWORD="$PG_SUPER_PASSWORD" psql -X -U postgres -c "select 1" > /dev/null 2>&1; then exit 0; fi
+            sleep 2
+          done
+          docker logs pg
+          exit 1
+
+      - name: Install
+        working-directory: postgres
+        env:
+          PGUSER: postgres
+        run: |
+          export PGPASSWORD="$PG_SUPER_PASSWORD"
+          psql -X -q -v svc_pw="$SVC_PASSWORD" -v gw_pw="$GATEWAY_PASSWORD" -f sql/01_setup.sql
+          psql -X -q -f sql/02_objects.sql
+          psql -X -q -f sql/03_iam.sql
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install psycopg
+        run: pip install "psycopg[binary]==3.3.10"
+
+      - name: Integration tests
+        working-directory: postgres
+        run: python -m unittest -v tests.test_session_unit tests.test_postgres
+
+      - name: Uninstall cleanly
+        working-directory: postgres
+        env:
+          PGUSER: postgres
+        run: |
+          export PGPASSWORD="$PG_SUPER_PASSWORD"
+          psql -X -q -f sql/99_uninstall.sql
+          left=$(psql -X -tA -c "select count(*) from pg_roles where rolname !~ '^pg_' and rolname <> 'postgres'")
+          [ "$left" = 0 ] || { echo "$left role(s) left behind"; exit 1; }
 
   secrets:
     name: Secret scan
