@@ -19,13 +19,17 @@ create profile iam_user_profile limit
 -- Every privilege is granted directly because the package runs with definer rights.
 create user iam_admin identified by "&1"
   default tablespace users quota 50m on users;
+-- So it can grant CREATE SESSION to new accounts.
 grant create session to iam_admin with admin option;
--- so it can grant CREATE SESSION to new accounts
-grant create table, create procedure, create trigger, create role to iam_admin;
+-- CREATE SEQUENCE is needed for the audit table's identity column.
+grant create table, create sequence, create procedure, create trigger, create role to iam_admin;
 grant create user, alter user to iam_admin;
-grant create job to iam_admin;                         -- daily expiry of agent identities
-grant select on sys.v_$session to iam_admin;           -- to report sessions still open at termination
-grant execute on sys.dbms_crypto to iam_admin;         -- random initial passwords
+-- Daily expiry of agent identities.
+grant create job to iam_admin;
+-- To report sessions still open at termination.
+grant select on sys.v_$session to iam_admin;
+-- Random initial passwords.
+grant execute on sys.dbms_crypto to iam_admin;
 
 -- The identity governance tool connects as this account. It can only run the package.
 create user sailpoint_svc identified by "&2" profile iam_user_profile;
