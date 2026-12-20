@@ -1,18 +1,23 @@
-# oracle-jml-provisioning
+# db-jml-provisioning
 
-Joiner, mover and leaver automation for Oracle database accounts, driven by an identity
-governance feed (SailPoint-style CSV), with every step audited. It also gives AI agents,
-such as an MCP server's database tools, their own identity: no password, a named owner,
-read-only access and a hard expiry.
+Joiner, mover and leaver automation for database accounts, driven by an identity governance
+feed (SailPoint-style CSV), with every step audited. It also gives AI agents, such as an MCP
+server's database tools, their own identity: no password, a named owner, read-only access and
+a hard expiry.
 
-**PostgreSQL version:** [`postgres/`](postgres/) applies the same lifecycle and feed format to
-PostgreSQL 16 or later. Its README explains where the two designs differ and why (transactional
-DDL, no autonomous transactions, no proxy login).
+It comes in two versions that read the same feed:
 
-> **About this repository.** This is a public re-creation of a pattern I built at
-> DentaQuest, written from scratch with made-up roles, job codes and people. It contains
-> no DentaQuest code or data. The AI agent identity part is a lab I designed for this
-> repository; it was not part of the DentaQuest work.
+- **Oracle** (this page): written for 19c, tested on 18c XE.
+- **PostgreSQL** ([`postgres/`](postgres/)): PostgreSQL 16 or later, tested on 16, 17 and 18.
+  Its README explains where the two designs differ and why (transactional DDL, no autonomous
+  transactions, no proxy login).
+
+The rest of this page covers the Oracle version.
+
+> **About this repository.** This is a public re-creation of a pattern I built in a
+> previous role, written from scratch with made-up roles, job codes and people. It contains
+> no employer code or data. The AI agent identity part is a lab I designed for this
+> repository; it was not part of that work.
 
 ## The problem it solves
 
