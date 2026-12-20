@@ -1,0 +1,5 @@
+action,hr_id,username,job_code
+provision,100201,JSMITH,CLAIMS_ANALYST
+provision,100202,ALEE,BILLING_SPECIALIST
+change,100201,JSMITH,CLAIMS_PROCESSOR
+terminate,100202,ALEE,

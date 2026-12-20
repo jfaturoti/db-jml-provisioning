@@ -1,0 +1,6 @@
+action,hr_id,username,job_code
+provision,100301,BKING,DATA_ANALYST
+provision,100302,X'||1,CLAIMS_ANALYST
+provision,abc,CJONES,DATA_ANALYST
+provision,100303,DPARK,NO_SUCH_JOB
+promote,100301,BKING,CLAIMS_ANALYST
