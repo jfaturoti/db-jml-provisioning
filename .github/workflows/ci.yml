@@ -1,0 +1,116 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  shell:
+    name: Feed runner (no database)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Make scripts executable (web uploads drop the executable bit)
+        run: chmod +x bin/run_feed.sh tests/test_run_feed.sh
+      - name: Lint shell scripts
+        run: shellcheck bin/run_feed.sh tests/test_run_feed.sh
+      - name: Feed runner tests
+        run: bash tests/test_run_feed.sh
+
+  oracle:
+    # Written for 19c. Oracle publishes no free 19c container image, so this tests the
+    # versions on both sides of it: 18c (the oldest with NO AUTHENTICATION), 21c and 23ai.
+    name: Package tests on Oracle ${{ matrix.version }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: "18c XE"
+            image: gvenzl/oracle-xe:18-slim
+            pdb: XEPDB1
+          - version: "21c XE"
+            image: gvenzl/oracle-xe:21-slim
+            pdb: XEPDB1
+          - version: "23ai Free"
+            image: gvenzl/oracle-free:23-slim
+            pdb: FREEPDB1
+    env:
+      PDB: ${{ matrix.pdb }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Make scripts executable (web uploads drop the executable bit)
+        run: chmod +x bin/run_feed.sh
+
+      - name: Make throwaway passwords for this run
+        run: |
+          for v in ORACLE_SYSTEM_PASSWORD ADMIN_PASSWORD SVC_PASSWORD GATEWAY_PASSWORD; do
+            pw="P$(openssl rand -hex 8)q"  # 18 characters
+            echo "::add-mask::$pw"
+            echo "$v=$pw" >> "$GITHUB_ENV"
+          done
+
+      - name: Start Oracle ${{ matrix.version }}
+        run: |
+          docker run -d --name oracle -p 1521:1521 \
+            -e ORACLE_PASSWORD="$ORACLE_SYSTEM_PASSWORD" \
+            -v "$PWD/sql:/sql:ro" \
+            "${{ matrix.image }}"
+          for _ in $(seq 1 180); do
+            if docker logs oracle 2>&1 | grep -q "DATABASE IS READY TO USE"; then exit 0; fi
+            sleep 5
+          done
+          docker logs oracle
+          exit 1
+
+      - name: Install (setup as SYS, objects and package as IAM_ADMIN)
+        run: |
+          {
+            echo "connect sys/\"$ORACLE_SYSTEM_PASSWORD\"@//localhost:1521/$PDB as sysdba"
+            echo "@/sql/01_setup.sql $ADMIN_PASSWORD $SVC_PASSWORD $GATEWAY_PASSWORD"
+            echo "exit"
+          } | docker exec -i oracle sqlplus -s -L /nolog
+          {
+            echo "connect iam_admin/\"$ADMIN_PASSWORD\"@//localhost:1521/$PDB"
+            echo "@/sql/02_objects.sql"
+            echo "@/sql/03_iam_provision.sql"
+            echo "exit"
+          } | docker exec -i oracle sqlplus -s -L /nolog
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install python-oracledb
+        run: pip install oracledb==26.2.0
+
+      - name: Integration tests
+        env:
+          ORACLE_DSN: localhost:1521/${{ matrix.pdb }}
+          SQLPLUS: docker exec -i oracle sqlplus
+          ORA_CONNECT: //localhost:1521/${{ matrix.pdb }}
+        run: python -m unittest -v tests.test_session_unit tests.test_oracle
+
+      - name: Uninstall cleanly
+        run: |
+          {
+            echo "connect sys/\"$ORACLE_SYSTEM_PASSWORD\"@//localhost:1521/$PDB as sysdba"
+            echo "@/sql/99_uninstall.sql"
+            echo "exit"
+          } | docker exec -i oracle sqlplus -s -L /nolog
+
+  secrets:
+    name: Secret scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
