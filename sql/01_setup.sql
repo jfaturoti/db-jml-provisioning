@@ -19,7 +19,8 @@ create profile iam_user_profile limit
 -- Every privilege is granted directly because the package runs with definer rights.
 create user iam_admin identified by "&1"
   default tablespace users quota 50m on users;
-grant create session to iam_admin with admin option;  -- so it can grant CREATE SESSION to new accounts
+grant create session to iam_admin with admin option;
+-- so it can grant CREATE SESSION to new accounts
 grant create table, create procedure, create trigger, create role to iam_admin;
 grant create user, alter user to iam_admin;
 grant create job to iam_admin;                         -- daily expiry of agent identities
