@@ -38,8 +38,11 @@ def rows(sql, **binds):
 
 
 def run_sys(sql):
+    """Run one statement as SYSTEM and commit. Oracle rolls back uncommitted changes when a
+    connection closes, so without the commit a test's UPDATE would silently disappear."""
     with system() as c:
         c.cursor().execute(sql)
+        c.commit()
 
 
 def roles(user):
@@ -205,7 +208,8 @@ class AgentIdentity(unittest.TestCase):
         call("terminate_user", "200054", "t-orphan-3")
         self.assertIn("LOCKED", account_status("AGT_HELPER"))
         self.assertIn("AGENT_LOCK", events("t-orphan-3"))
-        with self.assertRaisesRegex(oracledb.DatabaseError, "ORA-28000|ORA-28150"):
+        # Oracle may answer a refused proxy login with the deliberately vague ORA-01017.
+        with self.assertRaisesRegex(oracledb.DatabaseError, "ORA-28000|ORA-28150|ORA-01017"):
             agent("AGT_HELPER")
 
     def test_expired_agents_are_locked_by_the_sweep(self):
