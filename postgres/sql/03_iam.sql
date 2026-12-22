@@ -7,7 +7,8 @@
 --   * New login roles get no password. Nobody knows an initial credential; the first one
 --     comes through the reset process or directory sign-in (LDAP, certificate, IAM token).
 --     This also keeps passwords out of server logs, which can record CREATE ROLE text.
---   * Leavers' open sessions are ended with pg_terminate_backend, not only reported.
+--   * Leavers' open sessions are ended with pg_terminate_backend, not only reported, in a
+--     separate call after the termination commits (see iam.end_terminated_sessions).
 --   * Agents are NOLOGIN roles the gateway reaches with SET ROLE (there is no proxy login).
 --
 -- Every function that runs with the owner's rights pins search_path, and every dynamic
@@ -155,7 +156,6 @@ end $$;
 
 create or replace function iam.lock_agent(p_run_id text, p_user text, p_reason text)
 returns void language plpgsql set search_path = pg_catalog as $$
-declare v_n int;
 begin
   perform iam.log(p_run_id, 'AGENT_LOCK', null, p_user, p_reason);
   if pg_has_role('mcp_gateway', p_user, 'SET') then
@@ -164,10 +164,7 @@ begin
   end if;
   perform iam.revoke_managed(p_run_id, null, p_user, '{}');
   update iam.managed_user set status = 'TERMINATED', updated_at = now() where username = p_user;
-  v_n := iam.end_sessions(p_user, true);
-  if v_n > 0 then
-    perform iam.log(p_run_id, 'SESSIONS_ENDED', null, p_user, v_n || ' gateway session(s) ended');
-  end if;
+  -- Open gateway sessions are ended by iam.end_terminated_sessions after this commits.
 end $$;
 
 -- ---------- the interface the identity governance tool calls ----------
@@ -299,11 +296,20 @@ begin
 
     -- NOLOGIN stops new sign-ins; sessions already open are ended last. Ending a session
     -- cannot be rolled back, which is the safe direction if anything above had failed.
-    v_n := iam.end_sessions(v_row.username, false);
+    -- A leaver should own nothing: application objects belong to owner roles nobody logs in
+    -- as. Anything owned is reported, so an eventual purge runs REASSIGN OWNED first.
+    select count(*) into v_n from pg_shdepend d join pg_roles r on r.oid = d.refobjid
+     where r.rolname = v_row.username and d.deptype = 'o';
     if v_n > 0 then
-      perform iam.log(p_run_id, 'SESSIONS_ENDED', v_hr, v_row.username, v_n || ' session(s) ended');
+      perform iam.log(p_run_id, 'OWNED_OBJECTS', v_hr, v_row.username,
+                      v_n || ' object(s) owned; REASSIGN OWNED before any purge');
     end if;
-    perform iam.log(p_run_id, 'DONE', v_hr, v_row.username, 'terminated');
+
+    -- Sessions already open are NOT ended here. This function runs in one transaction, and
+    -- NOLOGIN only takes effect when it commits: a session ended now could reconnect through a
+    -- connection pool before then. The caller ends them with iam.end_terminated_sessions once
+    -- this has committed (run_feed.sh does it straight after).
+    perform iam.log(p_run_id, 'DONE', v_hr, v_row.username, 'terminated; sessions end after commit');
     return 'OK';
   exception when others then
     get stacked diagnostics v_state = returned_sqlstate, v_msg = message_text;
@@ -473,6 +479,32 @@ begin
   return case when v_failed = 0 then 'OK' else format('ERROR IA011: %s agent(s) failed to lock', v_failed) end;
 end $$;
 
+-- Ends open sessions of every managed account already marked TERMINATED: people by their own
+-- backends, agents by gateway backends that announced them. Call it in a separate transaction
+-- after terminate_user, retire_agent or expire_agents has committed, so NOLOGIN and the revoked
+-- grants are already in force and a pooled reconnect is refused. Safe to run at any time.
+create or replace function iam.end_terminated_sessions(p_run_id text default null)
+returns text language plpgsql security definer set search_path = pg_catalog as $$
+declare
+  a record; v_n int; v_total int := 0; v_msg text;
+begin
+  for a in select username, hr_id, identity_type from iam.managed_user
+            where status = 'TERMINATED' order by username loop
+    begin
+      v_n := iam.end_sessions(a.username, a.identity_type = 'AGENT');
+      if v_n > 0 then
+        perform iam.log(p_run_id, 'SESSIONS_ENDED', a.hr_id, a.username, v_n || ' session(s) ended');
+        v_total := v_total + v_n;
+      end if;
+    exception when others then
+      get stacked diagnostics v_msg = message_text;
+      perform iam.log(p_run_id, 'FAILED', a.hr_id, a.username, 'ending sessions: ' || v_msg);
+      return 'ERROR IA012: ' || v_msg;
+    end;
+  end loop;
+  return 'OK ' || v_total || ' session(s) ended';
+end $$;
+
 -- ---------- access ----------
 -- Functions are executable by PUBLIC by default; take that away, then grant only the interface.
 revoke all on all functions in schema iam from public;
@@ -485,7 +517,8 @@ grant execute on function
   iam.provision_agent(text, text, text, int, text),
   iam.renew_agent(text, int, text),
   iam.retire_agent(text, text),
-  iam.expire_agents(text)
+  iam.expire_agents(text),
+  iam.end_terminated_sessions(text)
   to sailpoint_svc;
 
 reset role;
