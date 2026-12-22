@@ -19,6 +19,10 @@ jobs:
         run: shellcheck bin/run_feed.sh tests/test_run_feed.sh
       - name: Feed runner tests
         run: bash tests/test_run_feed.sh
+      - name: Lint and test the scheduled runner
+        run: |
+          shellcheck bin/scheduled_feed.sh tests/test_scheduled_feed.sh
+          bash tests/test_scheduled_feed.sh
 
   oracle:
     # Targets Oracle 19c. Oracle publishes no free 19c container image, so this runs on
@@ -62,19 +66,14 @@ jobs:
           docker logs oracle 2>&1 | tail -50
           exit 1
 
-      - name: Install (setup as SYS, objects and package as IAM_ADMIN)
+      - name: Install (SYS, then IAM_ADMIN, then SYS for session control, then IAM_ADMIN)
         run: |
-          {
-            echo "connect sys/\"$ORACLE_SYSTEM_PASSWORD\"@//localhost:1521/$PDB as sysdba"
-            echo "@/sql/01_setup.sql $ADMIN_PASSWORD $SVC_PASSWORD $GATEWAY_PASSWORD"
-            echo "exit"
-          } | docker exec -i oracle sqlplus -s -L /nolog
-          {
-            echo "connect iam_admin/\"$ADMIN_PASSWORD\"@//localhost:1521/$PDB"
-            echo "@/sql/02_objects.sql"
-            echo "@/sql/03_iam_provision.sql"
-            echo "exit"
-          } | docker exec -i oracle sqlplus -s -L /nolog
+          as_sys() { { echo "connect sys/\"$ORACLE_SYSTEM_PASSWORD\"@//localhost:1521/$PDB as sysdba"; cat; echo "exit"; } | docker exec -i oracle sqlplus -s -L /nolog; }
+          as_admin() { { echo "connect iam_admin/\"$ADMIN_PASSWORD\"@//localhost:1521/$PDB"; cat; echo "exit"; } | docker exec -i oracle sqlplus -s -L /nolog; }
+          echo "@/sql/01_setup.sql $ADMIN_PASSWORD $SVC_PASSWORD $GATEWAY_PASSWORD" | as_sys
+          echo "@/sql/02_objects.sql" | as_admin
+          echo "@/sql/02b_session_control.sql" | as_sys
+          echo "@/sql/03_iam_provision.sql" | as_admin
 
       - uses: actions/setup-python@v5
         with:
