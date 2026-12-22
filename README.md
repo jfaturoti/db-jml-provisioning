@@ -47,7 +47,7 @@ SAILPOINT_SVC  -- EXECUTE only -->  IAM_ADMIN.IAM_PROVISION
 |---|---|
 | Joiner (`provision_user`) | Creates the account with a random 18-character password (letters and digits, about 100 random bits) that is already expired and never stored, assigns `IAM_USER_PROFILE`, grants `CREATE SESSION` plus the roles the job code maps to |
 | Mover (`change_role`) | Grants the new job's roles **first**, then revokes catalog roles the new job does not include, so there is no access gap. Roles granted outside the catalog are left alone |
-| Leaver (`terminate_user`) | **Locks and expires the account first**, then revokes catalog roles and `CREATE SESSION`, reports sessions still open, and locks any AI agents the person owned |
+| Leaver (`terminate_user`) | **Locks and expires the account first**, then revokes catalog roles and `CREATE SESSION`, locks any AI agents the person owned, reports any objects the person owns, and **ends sessions already open**, including pooled connections |
 | Agent joiner (`provision_agent`) | Creates `AGT_<name>` with `NO AUTHENTICATION`, agent-only roles, a named active owner, a 1 to 90 day lifetime, and allows a proxy connection only from `MCP_GATEWAY` |
 | Agent renewal (`renew_agent`) | Extends an agent's lifetime by up to 90 days, only while its owner is still active. An agent locked by expiry comes back with its roles; one retired on request or locked because its owner left needs a new request |
 | Agent leaver (`retire_agent`, `expire_agents`) | Locks the agent, removes its proxy grant and roles. A daily scheduler job locks agents past their expiry |
@@ -64,8 +64,11 @@ SAILPOINT_SVC  -- EXECUTE only -->  IAM_ADMIN.IAM_PROVISION
 - `SAILPOINT_SVC` can run the package and nothing else: it cannot read the tables or create
   accounts directly.
 - `IAM_ADMIN` creates the catalog roles, so it holds them with admin option and needs no
-  `GRANT ANY ROLE`. It does not get `ALTER SYSTEM`, which is why open sessions are reported
-  instead of killed.
+  `GRANT ANY ROLE`. It does not get `ALTER SYSTEM`.
+- Ending open sessions needs `ALTER SYSTEM`, so that privilege sits with `IAM_OPS`, an account
+  that cannot sign in and owns one procedure (`sql/02b_session_control.sql`). The procedure only
+  ends sessions of accounts that are in `IAM_MANAGED_USER` and already `TERMINATED`, and only the
+  package may call it.
 - `MCP_GATEWAY` has no roles. It can only open proxy sessions as agents that were granted to it.
 
 **Fail closed**
@@ -141,6 +144,9 @@ Install:
 @sql/01_setup.sql <iam_admin_password> <sailpoint_svc_password> <mcp_gateway_password>
 -- as IAM_ADMIN
 @sql/02_objects.sql
+-- as SYS
+@sql/02b_session_control.sql
+-- as IAM_ADMIN
 @sql/03_iam_provision.sql
 ```
 
@@ -152,6 +158,58 @@ bin/run_feed.sh --check samples/feed.csv    # validate only, nothing runs
 bin/run_feed.sh samples/feed.csv
 ```
 
+## Running on a schedule
+
+`bin/scheduled_feed.sh` runs feeds unattended from cron or a systemd timer, for either engine.
+The identity tool drops feed files into an inbox; each run applies them and files them away.
+
+```
+/var/lib/db-jml/
+  inbox/        feeds waiting to run (*.csv)
+  processing/   a feed sits here while it runs
+  done/         applied cleanly, with its run log
+  failed/       had failed or rejected lines, or was unusable, with its run log
+```
+
+Credentials go in an env file that only its owner can read. It is parsed as `KEY=VALUE`, never
+executed, and only `PG*`, `ORA_*`, `SQLPLUS` and `PSQL` keys are accepted:
+
+```
+# /etc/db-jml/feed.env   (chmod 600, owned by the account cron runs as)
+ORA_CONNECT=//db-host:1521/ORCLPDB1
+ORA_PASSWORD=...
+```
+
+```
+# crontab: every 15 minutes, with the run log appended to a file
+*/15 * * * * bash /opt/db-jml/bin/scheduled_feed.sh --engine oracle --dir /var/lib/db-jml --env-file /etc/db-jml/feed.env >> /var/log/db-jml/scheduled.log 2>&1
+```
+
+For PostgreSQL, use `--engine postgres` with `PGHOST`, `PGDATABASE`, `PGUSER` and `PGPASSWORD`
+in the env file, or a `~/.pgpass` file for the cron account.
+
+What each run does:
+
+- **Never overlaps.** It takes a lock (`flock`). If the last run is still going, the new one logs
+  that and exits 0.
+- **Waits for files to finish arriving.** Files changed in the last 60 seconds are skipped until
+  the next run (`--settle` changes the wait).
+- **Runs oldest first, one file at a time**, and moves each to `done/` or `failed/` with a
+  timestamp, so a file is never applied twice. Re-running one would be safe anyway: rows already
+  applied come back as no-ops.
+- **Does not guess after a crash.** A file left in `processing/` by an interrupted run is reported
+  and left for a person to review.
+- **Exits 0, 1 or 2** (clean, some lines failed, unusable), so cron mail or your monitoring can
+  alert on anything but 0.
+
+Feeds and their logs contain names and HR ids, so keep `/var/lib/db-jml` readable only by the
+cron account (the script creates files with `umask 077`), and set a retention rule for `done/`
+that matches your audit requirements.
+
+A systemd timer works the same way: a oneshot service runs the command above, and the timer sets
+the schedule. `tests/test_scheduled_feed.sh` covers the behaviour above with stand-in runners, and
+the PostgreSQL suite runs it end to end against a real database.
+
 `sql/99_uninstall.sql` (as SYS) removes everything, including managed accounts. It is meant
 for labs and CI.
 
@@ -159,13 +217,34 @@ for labs and CI.
 
 - `tests/test_run_feed.sh`: 18 checks of the feed runner with a stand-in for SQL*Plus,
   including quote injection, passwords never appearing on the command line, and exit codes.
-- `tests/test_oracle.py`: 24 integration tests against a real database covering joiners,
+- `tests/test_oracle.py`: 26 integration tests against a real database covering joiners,
   movers, leavers, open sessions, the append-only audit table, service account limits, and
   every agent identity rule (proxy-only access, owner checks, the 90-day cap, owner
   termination, the expiry sweep and renewal).
+- `tests/test_scheduled_feed.sh`: 25 checks of the scheduled runner with stand-in runners,
+  including overlap locking, files still being written, oldest-first order, env file permissions,
+  and env file values never being executed.
 - CI runs the Oracle suite on 18c XE (the free stand-in for 19c) and the PostgreSQL suite on 16,
   17 and 18, each in its own container (install, test, uninstall), plus both feed runner suites
   and a gitleaks secret scan.
+
+## Purging a leaver's account
+
+The leaver process locks accounts; it never drops them, so audit history keeps a real account to
+point to. When your retention rules allow an account to be removed, check what it owns first.
+`terminate_user` already logs an `OWNED_OBJECTS` event if there is anything.
+
+- **Oracle:** there is no `REASSIGN OWNED`, and `DROP USER ... CASCADE` deletes everything the user
+  owns. Move tables and code to the owning schema first (recreate them there, or export and import
+  them), confirm `SELECT COUNT(*) FROM dba_objects WHERE owner = '<USER>'` returns 0, then drop the
+  user without `CASCADE`, so the drop fails if anything was missed.
+- **PostgreSQL:** run these in every database in the cluster, then drop the role once:
+
+  ```sql
+  REASSIGN OWNED BY leaver TO app_owner;   -- hand any objects to the owning role
+  DROP OWNED BY leaver;                    -- remove the leaver's remaining grants
+  DROP ROLE leaver;                        -- once, after every database is clean
+  ```
 
 ## Limitations
 
@@ -179,8 +258,6 @@ for labs and CI.
   `IAM_ADMIN` itself must be protected: lock it after installing, and change the package
   through reviewed releases.
 - `TRUNCATE` bypasses triggers. Send `IAM_AUDIT` to a central log store if it must be tamper-evident.
-- Open sessions are reported, not ended. Ending them needs `ALTER SYSTEM`, which belongs to
-  a separate DBA process.
 - Passwords containing a double quote are not supported by `run_feed.sh`.
 
 ## License
