@@ -49,6 +49,7 @@ grep -q " -w " "$tmp/args.log" && ok "psql told never to prompt" || bad "psql ma
 grep -q "PGUSER=sailpoint_svc" "$tmp/env.log" && ok "PGUSER defaults to sailpoint_svc" || bad "PGUSER default missing"
 grep -q "ON_ERROR_STOP=1" "$tmp/args.log" && ok "ON_ERROR_STOP set" || bad "ON_ERROR_STOP missing"
 grep -q "iam.terminate_user(:'hr_id', :'run_id')" "$tmp/stdin.log" && ok "values passed as quoted psql variables" || bad "values not passed as variables"
+grep -q "iam.end_terminated_sessions(:'run_id')" "$tmp/stdin.log" && ok "a leaver line ends sessions in a second statement" || bad "sessions not ended after the commit"
 
 rm -f "$tmp"/*.log
 bash "$run" "$samples/feed_with_errors.csv" > "$tmp/out" 2>&1
