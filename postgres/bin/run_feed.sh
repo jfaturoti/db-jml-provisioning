@@ -45,9 +45,15 @@ apply() {
   out=$("${psql_cmd[@]}" -X -w -q -t -A -v ON_ERROR_STOP=1 \
           -v hr_id="$hr_id" -v username="$username" -v job_code="$job_code" -v run_id="$run_id" \
           2>&1 <<< "$call") || rc=$?
-  if (( rc == 0 )) && [[ $out == OK || $out == NOOP ]]; then
+  # Every statement must answer OK or NOOP (a leaver line runs two, see below).
+  local line good=1
+  [[ -n $out ]] || good=0
+  while IFS= read -r line; do
+    [[ $line == OK* || $line == NOOP* ]] || good=0
+  done <<< "$out"
+  if (( rc == 0 && good )); then
     applied=$((applied + 1))
-    echo "line $lineno: ${out,,}"
+    echo "line $lineno: $(head -n 1 <<< "$out" | tr '[:upper:]' '[:lower:]')"
   else
     failed=$((failed + 1))
     echo "line $lineno: failed: $(head -n 2 <<< "$out" | tr '\n' ' ')" >&2
@@ -75,7 +81,11 @@ while IFS=, read -r action hr_id username job_code extra || [[ -n ${action:-} ]]
       [[ -n $job_code ]] || { reject "change needs job_code"; continue; }
       call="select iam.change_role(:'hr_id', :'job_code', :'run_id');" ;;
     terminate)
-      call="select iam.terminate_user(:'hr_id', :'run_id');" ;;
+      # Two statements, so two transactions: NOLOGIN and the revokes commit first, then the
+      # leaver's open sessions are ended. Ending them before the commit would let a connection
+      # pool reconnect in between.
+      call="select iam.terminate_user(:'hr_id', :'run_id');
+select iam.end_terminated_sessions(:'run_id');" ;;
     *) reject "unknown action '$action'"; continue ;;
   esac
   if (( check_only )); then
