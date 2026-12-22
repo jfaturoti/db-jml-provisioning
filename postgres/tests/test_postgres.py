@@ -151,13 +151,39 @@ class Leaver(unittest.TestCase):
         live = connect("t_sess", pw)
         try:
             self.assertEqual(call("terminate_user", "300021", "p-sess-2"), "OK")
-            self.assertIn("SESSIONS_ENDED", events("p-sess-2"))
-            with self.assertRaises(psycopg.OperationalError):
-                live.execute("select 1")
+            # Committed: new sign-ins are refused, even before any session is ended.
             with self.assertRaises(psycopg.OperationalError):
                 connect("t_sess", pw)
+            # The open session survives the termination itself...
+            self.assertEqual(live.execute("select 1").fetchone()[0], 1)
+            # ...and is ended by the separate call that runs after the commit.
+            self.assertTrue(call("end_terminated_sessions", "p-sess-3").startswith("OK 1 "))
+            self.assertIn("SESSIONS_ENDED", events("p-sess-3"))
+            with self.assertRaises(psycopg.OperationalError):
+                live.execute("select 1")
         finally:
             live.close()
+
+    def test_sessions_of_active_people_are_never_ended(self):
+        call("provision_user", "300022", "T_STAYS", "DATA_ANALYST", "p-stay-1")
+        pw = password()
+        run_su("alter role t_stays password '%s'" % pw)
+        live = connect("t_stays", pw)
+        try:
+            call("end_terminated_sessions", "p-stay-2")
+            self.assertEqual(live.execute("select 1").fetchone()[0], 1)
+        finally:
+            live.close()
+
+    def test_owned_objects_are_reported(self):
+        call("provision_user", "300023", "T_OWNS", "DATA_ANALYST", "p-owns-1")
+        run_su("create table public.t_owned_by_leaver (x int)")
+        try:
+            run_su("alter table public.t_owned_by_leaver owner to t_owns")
+            self.assertEqual(call("terminate_user", "300023", "p-owns-2"), "OK")
+            self.assertIn("OWNED_OBJECTS", events("p-owns-2"))
+        finally:
+            run_su("drop table public.t_owned_by_leaver")
 
 
 @needs_db
@@ -238,7 +264,8 @@ class AgentIdentity(unittest.TestCase):
         try:
             self.assertEqual(call("terminate_user", "300055", "p-orphan-3"), "OK")
             self.assertIn("AGENT_LOCK", events("p-orphan-3"))
-            self.assertIn("SESSIONS_ENDED", events("p-orphan-3"))
+            call("end_terminated_sessions", "p-orphan-4")
+            self.assertIn("SESSIONS_ENDED", events("p-orphan-4"))
             with self.assertRaises(psycopg.OperationalError):
                 live.execute("select 1")
             with self.assertRaises(psycopg.errors.InsufficientPrivilege):
@@ -294,6 +321,36 @@ class FeedEndToEnd(unittest.TestCase):
         self.assertEqual(memberships("t_feed1"), {"iam_connect", "claims_read", "claims_write"})
         self.assertFalse(role("t_feed2")[0])
         self.assertIsNone(role("t_feed3"))
+
+
+@needs_db
+class ScheduledFeed(unittest.TestCase):
+    """bin/scheduled_feed.sh picking a feed up from an inbox, the way cron would."""
+
+    def test_inbox_feed_is_applied_and_archived(self):
+        root = os.path.dirname(HERE)
+        with tempfile.TemporaryDirectory() as work:
+            inbox = os.path.join(work, "jml", "inbox")
+            os.makedirs(inbox)
+            feed = os.path.join(inbox, "sailpoint-export.csv")
+            with open(feed, "w", encoding="utf-8") as fh:
+                fh.write("action,hr_id,username,job_code\n"
+                         "provision,300200,T_CRON1,DATA_ANALYST\n")
+            old = os.path.getmtime(feed) - 600
+            os.utime(feed, (old, old))
+            env_file = os.path.join(work, "feed.env")
+            with open(env_file, "w", encoding="utf-8") as fh:
+                fh.write("PGUSER=sailpoint_svc\nPGPASSWORD=%s\n" % os.environ["SVC_PASSWORD"])
+            os.chmod(env_file, 0o600)
+            env = {k: v for k, v in os.environ.items() if not k.startswith("PGUSER") and k != "PGPASSWORD"}
+            result = subprocess.run(["bash", os.path.join(root, "bin", "scheduled_feed.sh"), "--engine", "postgres",
+                                     "--dir", os.path.join(work, "jml"), "--env-file", env_file],
+                                    env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            archived = os.listdir(os.path.join(work, "jml", "done"))
+            self.assertEqual(len([f for f in archived if f.endswith(".csv")]), 1, archived)
+            self.assertEqual(os.listdir(inbox), [])
+        self.assertEqual(memberships("t_cron1"), {"iam_connect", "reporting_read"})
 
 
 if __name__ == "__main__":
