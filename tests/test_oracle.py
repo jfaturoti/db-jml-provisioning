@@ -132,18 +132,35 @@ class Leaver(unittest.TestCase):
         self.assertEqual(rows("select status from iam_admin.iam_managed_user where hr_id = '200020'")[0][0],
                          "TERMINATED")
 
-    def test_open_session_reported_and_new_sign_in_blocked(self):
+    def test_open_session_is_ended_and_new_sign_in_blocked(self):
         call("provision_user", "200021", "T_SESS", "DATA_ANALYST", "t-sess-1")
         pw = "T" + uuid.uuid4().hex[:17]  # throwaway, made at run time
         run_sys('alter user t_sess identified by "%s" account unlock' % pw)
         live = oracledb.connect(user="t_sess", password=pw, dsn=DSN)
         try:
             call("terminate_user", "200021", "t-sess-2")
-            self.assertIn("OPEN_SESSIONS", events("t-sess-2"))
+            self.assertIn("SESSIONS_ENDED", events("t-sess-2"))
+            with self.assertRaises(oracledb.Error):
+                live.cursor().execute("select 1 from dual")
             with self.assertRaisesRegex(oracledb.DatabaseError, "ORA-28000"):
                 oracledb.connect(user="t_sess", password=pw, dsn=DSN)
         finally:
-            live.close()
+            try:
+                live.close()
+            except oracledb.Error:
+                pass
+
+    def test_owned_objects_are_reported(self):
+        call("provision_user", "200024", "T_OWNS", "DATA_ANALYST", "t-owns-1")
+        run_sys("create sequence t_owns.leftover_seq")
+        call("terminate_user", "200024", "t-owns-2")
+        self.assertIn("OWNED_OBJECTS", events("t-owns-2"))
+
+    def test_session_control_only_touches_terminated_managed_accounts(self):
+        with system() as c:
+            ended = c.cursor().var(int)
+            with self.assertRaisesRegex(oracledb.DatabaseError, "ORA-20020"):
+                c.cursor().callproc("iam_ops.end_managed_sessions", ["SYSTEM", ended])
 
 
 @needs_db
