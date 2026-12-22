@@ -26,10 +26,17 @@ grant create table, create sequence, create procedure, create trigger, create ro
 grant create user, alter user to iam_admin;
 -- Daily expiry of agent identities.
 grant create job to iam_admin;
--- To report sessions still open at termination.
-grant select on sys.v_$session to iam_admin;
+-- To report objects a leaver owns, so a later purge moves them before any DROP USER.
+grant select on sys.dba_objects to iam_admin;
 -- Random initial passwords.
 grant execute on sys.dbms_crypto to iam_admin;
+
+-- Owner of the one procedure that can end sessions (02b_session_control.sql). It cannot sign
+-- in, and it is the only account here holding ALTER SYSTEM, so the provisioning package never
+-- does: the package may only call that procedure, which only touches terminated managed accounts.
+create user iam_ops no authentication;
+grant alter system to iam_ops;
+grant select on sys.v_$session to iam_ops;
 
 -- The identity governance tool connects as this account. It can only run the package.
 create user sailpoint_svc identified by "&2" profile iam_user_profile;

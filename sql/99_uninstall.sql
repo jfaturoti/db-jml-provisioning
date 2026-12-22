@@ -10,6 +10,7 @@ begin
   end loop;
 end;
 /
+drop user iam_ops cascade;
 drop user mcp_gateway cascade;
 drop user sailpoint_svc cascade;
 drop user iam_admin cascade;

@@ -190,6 +190,21 @@ create or replace package body iam_provision as
     raise_application_error(-20009, p_message);
   end fail;
 
+  -- End the open sessions of an account that is already locked and marked TERMINATED.
+  -- ALTER USER commits on its own, so by now no new sign-in or pooled reconnect can succeed.
+  -- A failure here is logged, not raised: the account is already locked.
+  procedure end_sessions(p_run_id varchar2, p_hr_id varchar2, p_user varchar2) is
+    v_n pls_integer;
+  begin
+    iam_ops.end_managed_sessions(p_user, v_n);
+    if v_n > 0 then
+      log_event(p_run_id, 'SESSIONS_ENDED', p_hr_id, p_user, v_n || ' session(s) ended');
+    end if;
+  exception
+    when others then
+      log_event(p_run_id, 'FAILED', p_hr_id, p_user, 'ending sessions: ' || sqlerrm);
+  end end_sessions;
+
   -- Shut an agent identity down: lock it, end its proxy path, remove its roles.
   procedure lock_agent(p_run_id varchar2, p_user varchar2, p_reason varchar2) is
   begin
@@ -211,6 +226,7 @@ create or replace package body iam_provision as
     update iam_managed_user set status = 'TERMINATED', updated_at = systimestamp
      where username = p_user;
     commit;
+    end_sessions(p_run_id, null, p_user);
   end lock_agent;
 
   procedure provision_user(p_hr_id in varchar2, p_username in varchar2,
@@ -375,13 +391,17 @@ create or replace package body iam_provision as
       lock_agent(p_run_id, a.username, 'owner hr_id ' || v_hr || ' terminated');
     end loop;
 
-    -- Locking stops new sign-ins but does not end sessions already open. Killing them
-    -- needs ALTER SYSTEM, which is too broad for this package, so they are reported.
-    select count(*) into v_n from v$session where username = v_row.username;
+    -- A leaver should own nothing: application objects belong to schema owners. Anything owned
+    -- is reported, because a later DROP USER ... CASCADE would delete it.
+    select count(*) into v_n from dba_objects where owner = v_row.username;
     if v_n > 0 then
-      log_event(p_run_id, 'OPEN_SESSIONS', v_hr, v_row.username,
-                v_n || ' session(s) still open; end them through the DBA process');
+      log_event(p_run_id, 'OWNED_OBJECTS', v_hr, v_row.username,
+                v_n || ' object(s) owned; move them before any DROP USER');
     end if;
+
+    -- Locking stops new sign-ins but not sessions already open. The lock is committed, so
+    -- end them now through IAM_OPS, which holds ALTER SYSTEM so this package does not.
+    end_sessions(p_run_id, v_hr, v_row.username);
     log_event(p_run_id, 'DONE', v_hr, v_row.username, 'terminated');
   exception
     when others then

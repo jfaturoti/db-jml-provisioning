@@ -81,3 +81,6 @@ insert into iam_role_catalog values ('DATA_ANALYST',       'REPORTING_READ');
 -- Agents get read-only reporting access and nothing that touches claims or members.
 insert into iam_role_catalog values ('AGENT_REPORTING_READ', 'REPORTING_READ');
 commit;
+
+-- The session-control procedure checks this table before ending any session.
+grant select on iam_managed_user to iam_ops;
